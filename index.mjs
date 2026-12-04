@@ -18,7 +18,7 @@
 // (totalCredits/usedCredits/remainingCredits) plus today/month call stats.
 // The enterprise edition has no daily check-in (resource points are
 // organization-purchased), so no checkin hook is implemented on purpose.
-import { createDecipheriv, createHash } from "node:crypto"
+import { createDecipheriv, createHash, randomUUID } from "node:crypto"
 import { readFileSync, statSync, existsSync, mkdirSync, rmSync } from "node:fs"
 import { spawn } from "node:child_process"
 import { tmpdir } from "node:os"
@@ -1336,10 +1336,173 @@ async function personalUsageOf(cookieStr, auth) {
   return computePersonalUsage(await personalConsoleGet("/api/dumate/points/quota_overview", cookieStr), auth)
 }
 
+// ---- personal growth-plan tasks / draws / risk beacon --------------------
+const GROWTH = "/api/dumate/activity/growth-plan"
+const BEACON_URL = "https://h2tcbox.baidu.com/ztbox"
+const BEACON_TTL_MS = 3600_000
+const BEACON_TIMEOUT_MS = 8_000
+const beaconSeen = new Map() // account -> last beat ms
+const taskSeen = new Map() // account -> beijing day already processed
+
+const REPORTABLE_TASKS = new Set(["PC_PUSH", "USE_SKILL", "CODE_MODE", "CREATE_SCHEDULED_TASK", "FIRST_CREATE_SCHEDULED_TASK", "MEDIA_SUITE_CREATION", "SUITE", "DOWNLOAD_PC_CHAT"])
+const NEVER_TASKS = new Set(["DUAL_LOGIN", "MOBILE_PUSH", "DOWNLOAD_MOBILE_CHAT", "INVITATION", "FIRST_PRO_AUTO_RENEW", "PRO_AUTO_RENEW", "COFFEE2026"])
+
+function beijingDay(ms) {
+  return new Date((ms || Date.now()) + 8 * 3600_000).toISOString().slice(0, 10)
+}
+
+// classifyTask 复刻官方任务板的资格闸：额度未确认的一律不猜。
+function classifyTask(task) {
+  if (!task || typeof task !== "object") return "unknown"
+  const repeat = Number(task.repeat_count) || 0
+  const completed = Number(task.completed_count) || 0
+  if (repeat > 0 && completed >= repeat) return "done"
+  const terminals = task.display_terminal
+  if (Array.isArray(terminals) && terminals.length && !terminals.includes("pc")) return "terminal"
+  const type = String(task.task_type || "")
+  if (type === "QUERY_INPUT") return repeat > 0 && completed < repeat ? "query" : "unknown"
+  if (REPORTABLE_TASKS.has(type)) return repeat > 0 && completed < repeat ? "report" : "unknown"
+  if (NEVER_TASKS.has(type)) return "never"
+  return "unknown"
+}
+
+// 风控心跳（保活）：官方渲染进程上报 ztbox 的那一条，每账号每小时至多一次。
+async function personalBeacon(auth, cookieStr) {
+  if (!optionOf(auth, "risk_beacon", true)) return { sent: false, reason: "disabled" }
+  const key = String((auth && auth.accountId) || "anonymous")
+  const last = beaconSeen.get(key) || 0
+  if (Date.now() - last < BEACON_TTL_MS) return { sent: false, reason: "rate-limited" }
+  beaconSeen.set(key, Date.now())
+  const deviceId = (auth && auth.deviceId) || "1|windows." + createHash("sha256").update("bdmate-ojbk|personal|" + key).digest("hex")
+  const data = {
+    cateid: "99",
+    actiondata: {
+      id: 20201,
+      type: "0",
+      timestamp: Date.now(),
+      content: {
+        page: "main_page",
+        type: "click",
+        value: "open_app",
+        source: "pc",
+        from: "dumate",
+        ext: {
+          apptype: "12670",
+          device_id: deviceId,
+          total_guess_physical_gb: 16,
+          if_memory_less_60: 1,
+          if_cold_start: 1,
+        },
+      },
+    },
+  }
+  const url = BEACON_URL + "?action=zpblog&v=2.0&appname=dumate&data=" + encodeURIComponent(JSON.stringify(data))
+  try {
+    await fetch(url, { headers: { Accept: "*/*", "User-Agent": UA }, signal: AbortSignal.timeout(BEACON_TIMEOUT_MS) })
+  } catch {}
+  void cookieStr
+  return { sent: true }
+}
+
+async function personalTaskChat(cookieStr) {
+  const token = await personalToken(cookieStr)
+  const accountId = await personalAccountId(cookieStr)
+  const res = await fetch(PER_GATEWAY + "/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + token,
+      "Content-Type": "application/json",
+      "User-Agent": UA,
+      "X-Dumate-Api-Protocol": "openai",
+      "X-Dumate-Account-Id": accountId,
+      "X-Appbuilder-Dumate-Account-Id": accountId,
+      "X-Dumate-Prd-Source": "personal",
+      "X-Dumate-Request-Id": randomUUID(),
+    },
+    body: JSON.stringify({ model: "deepseek-v41-flash", messages: [{ role: "user", content: "用一句话说明今天适合做什么。" }], max_tokens: 64, stream: false }),
+    signal: AbortSignal.timeout(12_000),
+  })
+  return res.ok
+}
+
+async function personalDrawOnce(cookieStr) {
+  const id = randomUUID()
+  const res = await fetch(PER_CONSOLE + GROWTH + "/draw", {
+    method: "POST",
+    headers: { ...personalConsoleHeaders(cookieStr), "X-Bce-Request-Id": id },
+    body: JSON.stringify({ source: "pc", riskContext: {}, "x-bce-request-id": id }),
+    signal: AbortSignal.timeout(8_000),
+  })
+  const text = await res.text()
+  let payload = null
+  try { payload = JSON.parse(text) } catch {}
+  if (!res.ok || payload === null || typeof payload !== "object" || payload.success === false) {
+    throw new Error(cardText((payload && payload.message) || "") || "抽奖失败（HTTP " + res.status + "）")
+  }
+  return payload.result ?? payload
+}
+
+// personalRunTasks：任务板过一遍 + 抽奖（有界：complete ≤10、提问 ≤3、抽奖 ≤10）。
+async function personalRunTasks(auth, cookieStr) {
+  const out = { completed: 0, queries: 0, draws: 0, failed: 0, detail: "" }
+  const day = beijingDay()
+  const key = String((auth && auth.accountId) || "anonymous")
+  if (taskSeen.get(key) === day) return { ...out, detail: "今天已经做过" }
+  let list = null
+  try {
+    list = await personalConsolePost(GROWTH + "/tasks", { device: "pc", version: "1.0.100", riskContext: {} }, cookieStr)
+  } catch (e) {
+    out.failed++
+    out.detail = "任务列表读取失败：" + cardText(e && e.message ? e.message : e)
+    return out
+  }
+  const tasks = Array.isArray(list && list.tasks) ? list.tasks : Array.isArray(list && list.result && list.result.tasks) ? list.result.tasks : []
+  const allowQuery = optionOf(auth, "auto_task_chat", true)
+  for (const task of tasks) {
+    const kind = classifyTask(task)
+    if (kind !== "report" && kind !== "query") continue
+    if (kind === "query" && (!allowQuery || out.queries >= 3)) continue
+    const id = task.task_id ?? task.id
+    if (id === undefined || id === null) continue
+    try {
+      if (kind === "query") {
+        const ok = await personalTaskChat(cookieStr)
+        if (!ok) { out.failed++; continue }
+        out.queries++
+      }
+      await personalConsolePost(GROWTH + "/task/complete", { task_id: id, riskContext: {}, source: "pc" }, cookieStr)
+      out.completed++
+    } catch {
+      out.failed++
+    }
+  }
+  if (optionOf(auth, "auto_draw", true)) {
+    try {
+      const status = await personalConsoleGet(GROWTH + "/draw/status?source=pc", cookieStr)
+      let remaining = Number((status && (status.remaining_draws ?? status.remainingDraws)) || 0)
+      const prizes = []
+      while (remaining-- > 0 && out.draws < 10) {
+        try {
+          const r = await personalDrawOnce(cookieStr)
+          out.draws++
+          if (r && (r.prize_name || r.prizeName)) prizes.push(String(r.prize_name || r.prizeName))
+        } catch {
+          out.failed++
+          break
+        }
+      }
+      if (prizes.length) out.detail += "抽到：" + prizes.join("、")
+    } catch {}
+  }
+  taskSeen.set(key, day)
+  return out
+}
+
 async function personalCheckinOf(cookieStr, auth) {
   if (!optionOf(auth, "auto_checkin", true)) {
     return { outcome: "done", credit: 0, message: "插件选项里关闭了自动签到" }
   }
+  await personalBeacon(auth, cookieStr)
   const before = (await personalConsoleGet("/api/dumate/points/loginBonusInfo", cookieStr)) || {}
   const beforePoints = num(before.totalPoints)
   let posted = null
@@ -1348,11 +1511,23 @@ async function personalCheckinOf(cookieStr, auth) {
   const credit = Math.max(0, num(after.totalPoints) - beforePoints)
   const claimed = credit > 0 || posted === true || Boolean(posted && typeof posted === "object" && (posted.success === true || posted.hasIssued === true))
   const times = Number(after.totalTimes) || Number(before.totalTimes) || 0
+
+  let taskResult = null
+  if (optionOf(auth, "auto_tasks", true)) {
+    try { taskResult = await personalRunTasks(auth, cookieStr) } catch { taskResult = null }
+  }
+  const parts = []
+  if (claimed) parts.push("签到 +" + credit + " 积分")
+  if (taskResult) parts.push("任务 " + taskResult.completed + " / 抽奖 " + taskResult.draws + (taskResult.failed ? "（失败 " + taskResult.failed + "）" : ""))
+  if (taskResult && taskResult.detail) parts.push(taskResult.detail)
+  const message = parts.filter(Boolean).join("；") || "今天已经签到过了"
+
   return {
     outcome: claimed ? "claimed" : "done",
     credit,
     streak: times,
-    message: claimed ? ("签到 +" + credit + " 积分（累计 " + times + " 天）") : "今天已经签到过了",
+    message,
+    ...(taskResult && taskResult.draws ? { prizes: [{ name: "growth-plan", count: taskResult.draws }] } : {}),
   }
 }
 
@@ -1371,13 +1546,33 @@ const PERSONAL_FALLBACK = [
   { id: "glm-5", name: "GLM-5", context: 192000, output: 128000, reasoning: true },
 ]
 
-const personalConsoleHeaders = (cookieStr) => ({
-  Cookie: cookieStr,
-  "User-Agent": UA,
-  Accept: "application/json",
-  channel: PER_CHANNEL,
-  "X-Requested-With": "XMLHttpRequest",
-})
+const csrfFromCookieStr = (cookieStr) => {
+  const m = /(?:^|; )bce-user-info=([^;]*)/.exec(String(cookieStr || ""))
+  if (!m) return ""
+  let v = m[1]
+  try { v = decodeURIComponent(v) } catch {}
+  return v.replace(/^"|"$/g, "")
+}
+
+const personalConsoleHeaders = (cookieStr) => {
+  const headers = {
+    Cookie: cookieStr,
+    "User-Agent": UA,
+    Accept: "application/json",
+    "Accept-Language": "zh-CN",
+    "Content-Type": "application/json",
+    "X-Requested-With": "XMLHttpRequest",
+    Origin: PER_CONSOLE,
+    Referer: PER_CONSOLE + "/",
+    "dumate-version": "1.0.100",
+    "X-Dumate-Client-Type": "desktop",
+    "X-Dumate-Channel": PER_CHANNEL,
+    channel: PER_CHANNEL,
+  }
+  const csrf = csrfFromCookieStr(cookieStr)
+  if (csrf) headers.csrftoken = csrf
+  return headers
+}
 
 async function personalConsoleGet(path, cookieStr) {
   const res = await fetch(PER_CONSOLE + path, {
@@ -1637,6 +1832,30 @@ export const DuMatePersonalOjbkPlugin = async () => {
           key: "auto_checkin",
           label: "自动签到",
           description: "由 magpie 的排期每天自动领取登录奖励；关掉后只保留手动按钮。",
+          default: true,
+        },
+        {
+          key: "auto_tasks",
+          label: "自动做任务",
+          description: "签到后顺带过一遍成长计划任务板（只看已确认额度、可上报的任务），北京日界每天一次。",
+          default: true,
+        },
+        {
+          key: "auto_task_chat",
+          label: "任务代答",
+          description: "QUERY_INPUT 类任务用低价模型（deepseek-v41-flash）代问一句，每天最多 3 条；关掉则只做免提问的任务。",
+          default: true,
+        },
+        {
+          key: "auto_draw",
+          label: "自动抽奖",
+          description: "任务做完后按服务端 remaining_draws 把抽奖次数用掉（单日上限 10 次）。",
+          default: true,
+        },
+        {
+          key: "risk_beacon",
+          label: "风控心跳",
+          description: "按官方节奏向 h2tcbox 上报设备活跃（每账号每小时至多一次），保持设备指纹活跃；关掉则零出站。",
           default: true,
         },
       ],
