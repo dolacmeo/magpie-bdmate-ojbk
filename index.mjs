@@ -18,9 +18,9 @@
 // (totalCredits/usedCredits/remainingCredits) plus today/month call stats.
 // The enterprise edition has no daily check-in (resource points are
 // organization-purchased), so no checkin hook is implemented on purpose.
-import { createDecipheriv } from "node:crypto"
+import { createDecipheriv, createHash } from "node:crypto"
 import { readFileSync, statSync, existsSync, mkdirSync, rmSync } from "node:fs"
-import { execFileSync, spawn } from "node:child_process"
+import { spawn } from "node:child_process"
 import { tmpdir } from "node:os"
 import { createServer } from "node:net"
 import { join, dirname } from "node:path"
@@ -607,7 +607,9 @@ async function enterpriseSignIn(domain, credential) {
   if (!redirectUrl) throw new Error("登录没有返回跳转地址，请改用其他登录方式")
   const cookies = await sessionFromRedirect(redirectUrl)
   const me = await tenantWhoami(tenantApi, cookieHeaderOf(cookies))
-  return enterpriseAuthFrom(cookies, me, tenantApi)
+  const auth = enterpriseAuthFrom(cookies, me, tenantApi)
+  try { auth.deviceId = await enterpriseDeviceId(auth, cookieHeaderOf(cookies), tenantApi) } catch {}
+  return auth
 }
 
 async function enterpriseSendCode(domain, type, contact) {
@@ -619,53 +621,46 @@ async function enterpriseSendCode(domain, type, contact) {
   return tenantApi
 }
 
-// ---- desktop relay (the client's own qianfanproxy) -------------------------
-// The official client does not call the model gateway directly: it goes through
-// dumate-main-server's local OpenAI-compatible relay, which adds the headers the
-// gateway engine requires for the newest models (glm-54 and
-// ernie-v55-flash-preview answer 400 "required headers invalid" to a direct
-// call and 200 here). The relay owns the sign-in too, so nothing is decrypted
-// to use it.
-const RELAY_PATH = "/api/qianfanproxy/v1"
-const RELAY_TTL_MS = 60_000
-const RELAY_PROCESS = "dumate-main-server"
-let relayCache = { at: 0, url: "" }
+// ---- enterprise device identity -------------------------------------------
+// The gateway's newer models (glm-54, ernie-v55-flash-preview) refuse a plain
+// enterprise call with 400 "required headers invalid" unless the request also
+// carries X-Dumate-Device-Id, and that id must be a device the tenant has
+// registered. The official client keeps one in
+// qianfan_desk_xdg/data/sts/device_id.json; a plugin can register its own with
+//   POST {tenantApi}/v1/asc/identity/register {"vmid":"windows.<64 hex>"}
+// and then send "1|windows.<64 hex>". The vmid is derived from the account, so
+// it is stable across restarts and the registration is idempotent.
+const deviceCache = new Map() // account key -> "1|windows.<hash>"
 
-// relayPidFromTasklist picks the pid out of `tasklist /FO CSV /NH` output.
-function relayPidFromTasklist(text) {
-  const m = String(text ?? "").match(/"([^"]+)","(\d+)"/)
-  return m ? m[2] : ""
+function deviceKeyOf(auth) {
+  const a = auth || {}
+  return [a.tenantId || "", a.userId || "", a.accountId || ""].join("|")
 }
 
-// relayUrlFromNetstat finds that pid's loopback listening port.
-function relayUrlFromNetstat(text, pid) {
-  for (const line of String(text ?? "").split(/\r?\n/)) {
-    if (!/LISTENING/i.test(line)) continue
-    const cols = line.trim().split(/\s+/)
-    if (cols.length < 5 || cols[4] !== String(pid)) continue
-    const m = /^(?:127\.0\.0\.1|\[::1\]):(\d+)$/.exec(cols[1] ?? "")
-    if (m) return `http://127.0.0.1:${m[1]}${RELAY_PATH}`
+function vmidFromKey(key) {
+  return "windows." + createHash("sha256").update("bdmate-ojbk|" + key).digest("hex")
+}
+
+async function enterpriseDeviceId(auth, cookieStr, tenantApi) {
+  if (auth && auth.deviceId) return String(auth.deviceId)
+  const key = deviceKeyOf(auth)
+  const hit = deviceCache.get(key)
+  if (hit) return hit
+  const vmid = vmidFromKey(key)
+  const res = await fetch(tenantApi + "/v1/asc/identity/register", {
+    method: "POST",
+    headers: { Cookie: cookieStr, "Content-Type": "application/json", "User-Agent": UA, Accept: "application/json" },
+    body: JSON.stringify({ vmid }),
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!res.ok) {
+    const err = new Error("设备登记失败：HTTP " + res.status)
+    err.signIn = res.status === 401 || res.status === 403 ? "expired" : "kept"
+    throw err
   }
-  return ""
-}
-
-function desktopRelayUrl() {
-  const now = Date.now()
-  if (relayCache.url && now - relayCache.at < RELAY_TTL_MS) return relayCache.url
-  let url = ""
-  try {
-    const run = (cmd, args) => execFileSync(cmd, args, { encoding: "utf8", timeout: 8000, windowsHide: true })
-    if (process.platform === "win32") {
-      const pid = relayPidFromTasklist(run("tasklist", ["/FI", `IMAGENAME eq ${RELAY_PROCESS}.exe`, "/FO", "CSV", "/NH"]))
-      if (pid) url = relayUrlFromNetstat(run("netstat", ["-ano", "-p", "tcp"]), pid)
-    } else {
-      const out = run("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-c", RELAY_PROCESS])
-      const m = out.match(/\((?:127\.0\.0\.1|\*|\[::1\]):(\d+) \(LISTEN\)/)
-      if (m) url = `http://127.0.0.1:${m[1]}${RELAY_PATH}`
-    }
-  } catch { url = "" }
-  relayCache = { at: now, url }
-  return url
+  const deviceId = "1|" + vmid
+  deviceCache.set(key, deviceId)
+  return deviceId
 }
 
 // ---- token lifecycle (single-flight cache) ---------------------------------
@@ -806,16 +801,6 @@ export const DuMateEnterpriseOjbkPlugin = async () => {
             },
           }
         }
-        // The client's own relay is the one transport that carries the newest
-        // models; use it while that client is running and showing the
-        // enterprise sign-in this account was read from.
-        const desktop = readDesktopLogin()
-        const sameAccount =
-          !desktop?.accountId || !auth?.accountId || desktop.accountId === String(auth.accountId)
-        if (desktop?.providerType === "enterprise" && sameAccount && optionOf(auth, "relay_fallback", true)) {
-          const relay = desktopRelayUrl()
-          if (relay) return { baseURL: relay, apiKey: "nokey" }
-        }
         const tenantApi = tenantApiOf(auth)
         if (auth?.type !== "oauth" || !Array.isArray(auth.cookies) || !auth.cookies.length || !tenantApi) {
           return {
@@ -859,6 +844,11 @@ export const DuMateEnterpriseOjbkPlugin = async () => {
             headers.set("Content-Type", "application/json")
             headers.set("X-Dumate-Prd-Source", "enterprise")
             headers.set("X-Dumate-Tenant-Id", String(auth?.tenantId ?? process.env.DUMATE_ENTERPRISE_TENANT_ID ?? ""))
+            // the newest models need a registered device; register lazily once
+            try {
+              const deviceId = await enterpriseDeviceId(auth, cookieHeaderOf(cookies), tenantApi)
+              if (deviceId) headers.set("X-Dumate-Device-Id", deviceId)
+            } catch { /* fall through: older models still work without it */ }
             headers.delete("x-api-key")
             headers.delete("content-length")
             const res = await fetch(req ? req.url : input, {
@@ -927,14 +917,6 @@ export const DuMateEnterpriseOjbkPlugin = async () => {
       },
       // No daily check-in exists on the enterprise edition (resource points are
       // organization-purchased), so the hook is intentionally omitted.
-      options: [
-        {
-          key: "relay_fallback",
-          label: "本机中转兜底",
-          description: "glm-54 / ernie-v55-flash-preview 直连被网关拒绝时，改用官方客户端的本机中转（需要客户端在运行）。",
-          default: true,
-        },
-      ],
       methods: [
         {
           type: "oauth",
@@ -954,7 +936,9 @@ export const DuMateEnterpriseOjbkPlugin = async () => {
                   const host = new URL(origin).hostname
                   const cookies = await browserCookieLogin({ startUrl: origin + "/", requiredName: "dumate_enterprise_sessionid", domains: [host] })
                   const me = await tenantWhoami(tenantApi, cookieHeaderOf(cookies))
-                  return enterpriseAuthFrom(cookies, me, tenantApi)
+                  const auth = enterpriseAuthFrom(cookies, me, tenantApi)
+                  try { auth.deviceId = await enterpriseDeviceId(auth, cookieHeaderOf(cookies), tenantApi) } catch {}
+                  return auth
                 } catch (e) {
                   return { type: "failed", error: cardText(e && e.message ? e.message : e) }
                 }
@@ -1782,14 +1766,13 @@ export const _internal = {
   modelsFromTenant,
   fetchTenantModelList,
   MODEL_LIST_TTL_MS,
-  desktopRelayUrl,
-  relayUrlFromNetstat,
-  relayPidFromTasklist,
-  RELAY_PATH,
   parseIdentityPage,
   normalizeTenantDomain,
   findChromium,
   chromiumCandidates,
+  deviceKeyOf,
+  vmidFromKey,
+  enterpriseDeviceId,
   freePort,
   browserCookieLogin,
   personalModelEntry,

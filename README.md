@@ -71,14 +71,22 @@ POST /v1/agent-identity/inbound/login/session/{sessionId}/code-login     {type, 
 | provider | 选项 | 默认 | 作用 |
 |---|---|---|---|
 | `dumate` | `auto_checkin` 自动签到 | 开 | 关掉后插件不自动签到，只保留宿主的手动按钮 |
-| `dumate-enterprise` | `relay_fallback` 本机中转兜底 | 开 | 关掉后企业版只走直连网关，不再回退到官方客户端本机中转 |
 
 ## 聊天传输
 
 - 个人版：直连 `gateway/apis/v1/chat/completions`（Bearer token + 账户头）。
-- 企业版：**直连优先**；遇到引擎返回 `400 required headers invalid` 且本机官方客户端的
-  本地中转（`dumate-main-server` 的 `/api/qianfanproxy/v1`）在跑时，自动改走中转。
-  实测 `glm-54`、`ernie-v55-flash-preview` 直连必 400、经中转 200，其余模型直连正常。
+- 企业版：**纯直连**，不依赖官方客户端。
+
+  `glm-54`、`ernie-v55-flash-preview` 这类新模型要求请求带一个**已登记的设备号**
+  （`x-dumate-device-id: 1|windows.<64 hex>`），否则网关回 400 `required headers invalid`。
+  插件自己登记：
+
+  ```
+  POST {企业域}/api/dumate-enterprise/app/v1/asc/identity/register   {"vmid":"windows.<64 hex>"}
+  ```
+
+  `vmid` 由「tenantId|userId|accountId」做 SHA-256 派生，天然稳定、登记幂等；首次聊天时懒登记，
+  之后每次请求都带上这个设备号。登录流程（密码 / 短信 / 邮箱 / 浏览器）成功时也会顺带登记并写进 auth。
 
 ## 致谢与参考
 
