@@ -62,6 +62,12 @@ POST /v1/agent-identity/inbound/login/session/{sessionId}/code-login     {type, 
   `剩余 X / 共 Y 积分（已用 Z）`，分类余额同样按 active 池拆成 订阅 / 加购(`plan_point`) /
   赠送(`grant_point`、`event_bonus`)；套餐名按 `packageType` 映射（Pro / Max / Plus / 体验版）；
   被限流时另加一条提示窗。窗口里的 `used` 是「已用/总」百分比，供 magpie 路由排序。
+- 做任务（`auto_tasks`）：签到后按官方成长计划跑一遍 —— `growth-plan/tasks` 读任务板 →
+  资格闸 `completed_count < repeat_count` 且类型可上报（`DUAL_LOGIN` / 邀请 / 续费类永远跳过，
+  额度不明一律不猜）→ `growth-plan/task/complete` 上报（该端点本身即发奖）→
+  `growth-plan/draw/status` 读剩余次数 → `growth-plan/draw` 抽完。有界：上报 ≤10、代答 ≤3、抽奖 ≤10。
+- 风控心跳（`risk_beacon`）：`GET h2tcbox.baidu.com/ztbox?action=zpblog&...`，载荷是官方
+  `open_app` 抓包结构（cateid 99 / id 20201 / ext.device_id），每账号每小时至多一轮、单次 8s、失败静默。
 - 签到：`GET /api/dumate/points/loginBonusInfo` → `POST /api/dumate/points/loginBonus` →
   再读一次，用前后 `totalPoints` 增量作为本次所得（不读接口返回值猜积分），返回
   `{outcome, credit, streak, message}`，当天重复调用是幂等的。
@@ -71,6 +77,10 @@ POST /v1/agent-identity/inbound/login/session/{sessionId}/code-login     {type, 
 | provider | 选项 | 默认 | 作用 |
 |---|---|---|---|
 | `dumate` | `auto_checkin` 自动签到 | 开 | 关掉后插件不自动签到，只保留宿主的手动按钮 |
+| `dumate` | `auto_tasks` 自动做任务 | 开 | 签到后过一遍成长计划任务板，北京日界每天一次 |
+| `dumate` | `auto_task_chat` 任务代答 | 开 | QUERY_INPUT 类任务用 `deepseek-v41-flash` 代问一句，每天最多 3 条 |
+| `dumate` | `auto_draw` 自动抽奖 | 开 | 按服务端 `remaining_draws` 抽，单日上限 10 次 |
+| `dumate` | `risk_beacon` 风控心跳 | 开 | 每账号每小时至多一次 `h2tcbox` 设备活跃上报；关掉零出站 |
 
 ## 聊天传输
 
