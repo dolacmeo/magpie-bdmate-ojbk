@@ -893,7 +893,11 @@ export const DuMateEnterpriseOjbkPlugin = async () => {
           const uc = info?.userCredits ?? {}
           const total = Number(uc.totalCredits) || 0
           const used = Number(uc.usedCredits) || 0
-          const remain = Number(uc.remainingCredits) || Math.max(0, total - used)
+          const remainRaw = Number(uc.remainingCredits)
+          // A negative remainingCredits is DuMate's sentinel for "no cap":
+          // 企业资源点额度为上限 — the seat is bounded by the quota, not by a balance.
+          const uncapped = Number.isFinite(remainRaw) && remainRaw < 0
+          const remain = uncapped ? 0 : remainRaw || Math.max(0, total - used)
           const consume = info?.consume ?? {}
           const today = Number(consume.todayCallCount) || 0
           // `plan` must be a stable string: the host shows it on the account row and
@@ -902,7 +906,8 @@ export const DuMateEnterpriseOjbkPlugin = async () => {
           // figure goes into `windows`, where changing usage belongs.
           return {
             plan: "企业席位",
-            balance: `${remain.toFixed(2)} 资源点`,
+            // never surface the sentinel itself (-1.00) as if it were a balance
+            balance: uncapped ? "不限（按额度上限）" : `${remain.toFixed(2)} 资源点`,
             windows: [
               {
                 name: "今日调用",
@@ -915,9 +920,9 @@ export const DuMateEnterpriseOjbkPlugin = async () => {
               {
                 name: "Points",
                 used: total > 0 ? (100 * used) / total : 0,
-                display: `${used.toFixed(2)} / ${total.toFixed(2)}`,
+                display: uncapped ? `${used.toFixed(2)} / 不限` : `${used.toFixed(2)} / ${total.toFixed(2)}`,
                 amount: used,
-                limit: total,
+                limit: uncapped ? 0 : total,
                 unit: "points",
               },
             ],
