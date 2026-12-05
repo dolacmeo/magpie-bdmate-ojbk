@@ -895,10 +895,23 @@ export const DuMateEnterpriseOjbkPlugin = async () => {
           const used = Number(uc.usedCredits) || 0
           const remain = Number(uc.remainingCredits) || Math.max(0, total - used)
           const consume = info?.consume ?? {}
+          const today = Number(consume.todayCallCount) || 0
+          // `plan` must be a stable string: the host shows it on the account row and
+          // the accounts page diffs rows by it, so a changing number here made every
+          // poll look like a new account (hundreds of copies of one seat). The live
+          // figure goes into `windows`, where changing usage belongs.
           return {
-            plan: `企业席位 · 今日 ${Number(consume.todayCallCount) || 0} 次`,
+            plan: "企业席位",
             balance: `${remain.toFixed(2)} 资源点`,
             windows: [
+              {
+                name: "今日调用",
+                used: 0,
+                display: `${today} 次`,
+                amount: today,
+                limit: 0,
+                unit: "calls",
+              },
               {
                 name: "Points",
                 used: total > 0 ? (100 * used) / total : 0,

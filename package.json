@@ -1,6 +1,6 @@
 {
   "name": "magpie-bdmate-ojbk",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "把百度搭子企业版（DuMate Enterprise）的租户资源点接入 Magpie / OpenCode：Cookie → 租户 user_token → dumate-svc ais-v2 网关（OpenAI 兼容），余额展示、用量统计，支持复用桌面端企业登录态或手动粘贴 Cookie。",
   "type": "module",
   "main": "index.mjs",
